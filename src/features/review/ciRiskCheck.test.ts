@@ -53,9 +53,9 @@ const tokenLog = (error = '') =>
     '2026-11-24T05:55:16Z ##[error]Process completed with exit code 1.',
   ].join('\n')
 
-const riskBody = (extra = '') => `## Adversarial review\n\nNo findings.\n\n## Risk\n\n**Decision:** medium risk, needs a human${extra}`
+const riskBody = '## Risk\n\n**Decision:** medium risk, needs a human'
 
-type Review = { id: number; body: string; user: { login: string } }
+type Review = { id: number; body: string; user: { login: string; type: string } }
 
 type FakeOptions = {
   owner?: { login: string; type: string }
@@ -87,7 +87,7 @@ function fakeApi({
   sharedSecrets = ['YOKE_REVIEW_APP_PRIVATE_KEY'],
   policy = 'mode: merge\n',
   runs = [{ id: 1, steps: [appStep('success')] }],
-  reviews = [{ id: 9, body: riskBody(), user: { login: 'github-actions[bot]' } }],
+  reviews = [{ id: 9, body: riskBody, user: { login: 'yoke-review[bot]', type: 'Bot' } }],
   postStatus,
   autoMerge = true,
   classic,
@@ -348,13 +348,18 @@ describe('checkRiskSetup', () => {
     expect(last).toMatchObject({ name: 'Working', passed: false, detail: expect.stringContaining('open or push to a PR') })
   })
 
-  it('fails a ## Risk section posted without the App', async () => {
-    const body = riskBody('\n\n- no `yoke-review` App token: the App is not configured')
-    const { byName } = await check({ reviews: [{ id: 9, body, user: { login: 'github-actions[bot]' } }] })
+  it("passes Working on the App's ## Risk review, with its link", async () => {
+    const { byName } = await check()
     expect(byName('Working')).toMatchObject({
-      passed: false,
-      detail: expect.stringContaining('https://github.com/o/r/pull/5#pullrequestreview-9'),
+      passed: true,
+      detail: 'The yoke-review App posted a `## Risk` review: https://github.com/o/r/pull/5#pullrequestreview-9',
     })
+  })
+
+  it('ignores a ## Risk section appended to the adversarial review by the old flow', async () => {
+    const body = `## Adversarial review\n\nNo findings.\n\n${riskBody}`
+    const { byName } = await check({ reviews: [{ id: 9, body, user: { login: 'github-actions[bot]', type: 'Bot' } }] })
+    expect(byName('Working').passed).toBe(false)
   })
 })
 

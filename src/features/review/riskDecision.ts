@@ -64,8 +64,3 @@ export function riskSection({ approved, rating, blockers, author }: Decision, ev
     evidence,
   ].join('\n\n')
 }
-
-export function withRiskSection(body: string, section: string): string {
-  const index = body.indexOf(`\n\n${riskHeading}\n`)
-  return `${index === -1 ? body : body.slice(0, index)}\n\n${section}`
-}

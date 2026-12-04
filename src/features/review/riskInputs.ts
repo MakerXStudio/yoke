@@ -40,7 +40,10 @@ export type PostedReview = z.infer<typeof reviewsSchema>[number]
 
 export type Policy = { text: string; branch: string; sha: string; url: string }
 
-export const reviewAuthor = 'github-actions[bot]'
+const reviewAuthor = 'github-actions[bot]'
+
+export const isRiskReview = (review: { body: string; user: { type?: string } | null }): boolean =>
+  review.user?.type === 'Bot' && review.body.startsWith('## Risk\n')
 
 const reviewHeadings = ['## Adversarial review', '## Code review failed']
 

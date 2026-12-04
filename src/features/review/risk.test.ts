@@ -8,7 +8,6 @@ import type { Finding, Synthesis } from './findings'
 import type { GateContext } from './gate'
 import { ReviewError } from './pr'
 import { appClient, cachedFindings, type RiskDeps, riskReview, runRiskReview } from './risk'
-import { withRiskSection } from './riskDecision'
 import type { AppClient } from './riskMerge'
 
 const head = 'a'.repeat(40)
@@ -124,7 +123,6 @@ function deps({
     if (path === 'repos/o/r/pulls/5/reviews?per_page=100') return reviews
     throw new Error(`unexpected paginate ${path}`)
   })
-  const put = vi.fn(async () => ({}))
   const searches = vi.fn(async (_query: string, _variables: Record<string, string>): Promise<unknown> => {
     if (history instanceof Error) throw history
     return {
@@ -133,7 +131,7 @@ function deps({
       },
     }
   })
-  const approve = vi.fn(async () => ({}))
+  const approve = vi.fn(async (_path: string, _body?: unknown): Promise<unknown> => ({ id: 90 }))
   const appPut = vi.fn(async () => ({}))
   const graphql = vi.fn(async () => ({}))
   const log = vi.fn()
@@ -155,15 +153,20 @@ function deps({
   const riskDeps: RiskDeps = {
     get,
     paginate,
-    put,
     graphql: searches,
     app: app ? client : undefined,
     findings: () => synthesis,
     log,
     random,
   }
-  return { riskDeps, get, put, approve, appPut, graphql, searches, log, random }
+  return { riskDeps, get, approve, appPut, graphql, searches, log, random }
 }
+
+const approvals = (post: ReturnType<typeof deps>['approve']) =>
+  post.mock.calls.filter(([, body]) => typeof body === 'object' && body !== null && 'event' in body && body.event === 'APPROVE')
+
+const riskComment = (post: ReturnType<typeof deps>['approve']) =>
+  post.mock.calls.find(([, body]) => typeof body === 'object' && body !== null && 'event' in body && body.event === 'COMMENT')
 
 const reviewers = (reviewer: unknown) => [
   { name: 'production', protection_rules: [{ type: 'wait_timer' }, { type: 'required_reviewers', reviewers: [reviewer] }] },
@@ -171,14 +174,13 @@ const reviewers = (reviewer: unknown) => [
 
 describe('riskReview', () => {
   it('does nothing when the default branch has no policy', async () => {
-    const { riskDeps, put, approve } = deps({ policy: null })
+    const { riskDeps, approve } = deps({ policy: null })
     expect(await riskReview('success', context(), riskDeps)).toBe('No .github/yoke-risk.yml on the default branch, so risk review is off.')
-    expect(put).not.toHaveBeenCalled()
     expect(approve).not.toHaveBeenCalled()
   })
 
-  it('approves a low-risk PR on its exact head and records the evidence on the posted review', async () => {
-    const { riskDeps, put, approve } = deps()
+  it('approves a low-risk PR on its exact head with the Risk section, leaving the adversarial review alone', async () => {
+    const { riskDeps, approve, appPut } = deps()
     const section = await riskReview('success', context(), riskDeps)
     expect(section).toBe(
       [
@@ -194,9 +196,8 @@ describe('riskReview', () => {
       event: 'APPROVE',
       body: section,
     })
-    expect(put).toHaveBeenCalledWith('repos/o/r/pulls/5/reviews/77', {
-      body: `${postedBody}\n\n${section}`,
-    })
+    expect(approve).toHaveBeenCalledOnce()
+    expect(appPut).not.toHaveBeenCalled()
   })
 
   it('reads the policy from the default branch, so a PR editing it is rated high', async () => {
@@ -206,7 +207,7 @@ describe('riskReview', () => {
     const section = await riskReview('success', context(), riskDeps)
     expect(section).toContain('**Decision:** high risk, needs a human')
     expect(get).toHaveBeenCalledWith('repos/o/r/contents/.github/yoke-risk.yml?ref=main')
-    expect(approve).not.toHaveBeenCalled()
+    expect(approvals(approve)).toEqual([])
   })
 
   it('rates a file renamed out of a hard exclusion high', async () => {
@@ -219,7 +220,7 @@ describe('riskReview', () => {
       ],
     })
     expect(await riskReview('success', context(), riskDeps)).toContain('high risk')
-    expect(approve).not.toHaveBeenCalled()
+    expect(approvals(approve)).toEqual([])
   })
 
   it('rates an alwaysHuman file high', async () => {
@@ -227,7 +228,7 @@ describe('riskReview', () => {
       files: [{ filename: 'src/auth/notes.md' }],
     })
     expect(await riskReview('success', context(), riskDeps)).toContain('matches `alwaysHuman`')
-    expect(approve).not.toHaveBeenCalled()
+    expect(approvals(approve)).toEqual([])
   })
 
   it('approves a file outside the globs when the AI rates it low, recording its reason', async () => {
@@ -238,7 +239,7 @@ describe('riskReview', () => {
     const section = await riskReview('success', context(), riskDeps)
     expect(section).toContain('**Decision:** low risk, approved by `yoke-review`')
     expect(section).toContain('- AI risk rating: low: Renames a local variable.')
-    expect(approve).toHaveBeenCalledOnce()
+    expect(approvals(approve)).toHaveLength(1)
   })
 
   it.each<[string, Synthesis['risk'], string]>([
@@ -248,7 +249,7 @@ describe('riskReview', () => {
   ])('leaves a file outside the globs to a human when the AI rating is %s', async (_, risk, expected) => {
     const { riskDeps, approve } = deps({ files: [{ filename: 'src/api.ts' }], synthesis: { summary: 's', findings: [], risk } })
     expect(await riskReview('success', context(), riskDeps)).toContain(expected)
-    expect(approve).not.toHaveBeenCalled()
+    expect(approvals(approve)).toEqual([])
   })
 
   it('keeps a hard exclusion high when the AI rates it low', async () => {
@@ -259,7 +260,7 @@ describe('riskReview', () => {
     const section = await riskReview('success', context(), riskDeps)
     expect(section).toContain('**Decision:** high risk, needs a human')
     expect(section).toContain('AI risk rating: low: Config only. (not used, the globs decide)')
-    expect(approve).not.toHaveBeenCalled()
+    expect(approvals(approve)).toEqual([])
   })
 
   it.each<[string, Fixture, string, string?]>([
@@ -315,7 +316,7 @@ describe('riskReview', () => {
     const section = await riskReview(result, context(), riskDeps)
     expect(section).toContain('needs a human')
     expect(section).toContain(reason)
-    expect(approve).not.toHaveBeenCalled()
+    expect(approvals(approve)).toEqual([])
   })
 
   describe('author track record', () => {
@@ -346,7 +347,7 @@ describe('riskReview', () => {
       expect(section).toContain("- the author's track record does not pass the policy")
       expect(section).toContain(`**Author:** fails: `)
       expect(section).toContain(outcome)
-      expect(approve).not.toHaveBeenCalled()
+      expect(approvals(approve)).toEqual([])
     })
 
     const firstTime = { history: { merged: 0 } }
@@ -375,7 +376,7 @@ describe('riskReview', () => {
       expect(section).toContain(
         `**Author:** passes: \`dev\` has 0 merged PRs here (at least 1), but ${reason}, so the first-time rule does not apply`,
       )
-      expect(approve).toHaveBeenCalledOnce()
+      expect(approvals(approve)).toHaveLength(1)
     })
 
     it('records the exemptions it could not check', async () => {
@@ -386,7 +387,7 @@ describe('riskReview', () => {
       })
       const section = await riskReview('success', context(), riskDeps)
       expect(section).toContain('could not check every exemption: team `o/leads` needs the `yoke-review` App to check its members')
-      expect(approve).not.toHaveBeenCalled()
+      expect(approvals(approve)).toEqual([])
     })
 
     it("does not check a bot's track record", async () => {
@@ -408,9 +409,9 @@ describe('riskReview', () => {
     const appApproval = { id: 40, body: '## Risk', state: 'APPROVED', commit_id: 'old', user: { login: 'yoke-review[bot]' } }
 
     it('approves, then enables auto-merge as the App on the exact head with the first allowed method', async () => {
-      const { riskDeps, approve, graphql, put } = deps({ policy: mergePolicy })
+      const { riskDeps, approve, graphql, appPut } = deps({ policy: mergePolicy })
       const section = await riskReview('success', context(), riskDeps)
-      expect(approve).toHaveBeenCalledOnce()
+      expect(approvals(approve)).toHaveLength(1)
       expect(approve.mock.invocationCallOrder[0]).toBeLessThan(graphql.mock.invocationCallOrder[0] ?? 0)
       expect(graphql).toHaveBeenCalledWith(expect.stringContaining('enablePullRequestAutoMerge'), {
         pr: 'PR_5',
@@ -421,7 +422,7 @@ describe('riskReview', () => {
         '**Actions:**\n- auto-merge enabled as `yoke-review[bot]` with the `squash` method, the first the repo allows of squash, merge and rebase',
       )
       expect(section).toContain('Mode: `merge`')
-      expect(put).toHaveBeenCalledWith('repos/o/r/pulls/5/reviews/77', { body: expect.stringContaining('auto-merge enabled') })
+      expect(appPut).toHaveBeenCalledWith('repos/o/r/pulls/5/reviews/90', { body: section })
     })
 
     it('uses the merge method from the policy', async () => {
@@ -437,7 +438,7 @@ describe('riskReview', () => {
     ])('approves without enabling auto-merge when %s', async (_, fixture, reason) => {
       const { riskDeps, approve, graphql } = deps({ policy: mergePolicy, ...fixture })
       expect(await riskReview('success', context(), riskDeps)).toContain(reason)
-      expect(approve).toHaveBeenCalledOnce()
+      expect(approvals(approve)).toHaveLength(1)
       expect(graphql).not.toHaveBeenCalled()
     })
 
@@ -460,7 +461,7 @@ describe('riskReview', () => {
         ],
       })
       const section = await riskReview('success', context(), riskDeps)
-      expect(approve).not.toHaveBeenCalled()
+      expect(approvals(approve)).toEqual([])
       expect(appPut).toHaveBeenCalledOnce()
       expect(appPut).toHaveBeenCalledWith('repos/o/r/pulls/5/reviews/40/dismissals', {
         event: 'DISMISS',
@@ -479,7 +480,7 @@ describe('riskReview', () => {
         reviews: [appApproval],
       })
       const message = await riskReview('skipped', context(), riskDeps)
-      expect(approve).not.toHaveBeenCalled()
+      expect(approvals(approve)).toEqual([])
       expect(appPut).toHaveBeenCalledWith('repos/o/r/pulls/5/reviews/40/dismissals', {
         event: 'DISMISS',
         message: `${head} was pushed after the review and was not reviewed or rated, so it needs a human.`,
@@ -514,13 +515,13 @@ describe('riskReview', () => {
     it('leaves a sampled low-risk PR for a manual approval and labels it', async () => {
       const { riskDeps, approve } = deps({ policy: samplePolicy, roll: 0.1 })
       const section = await riskReview('success', context(), riskDeps)
-      expect(approve).not.toHaveBeenCalledWith('repos/o/r/pulls/5/reviews', expect.anything())
+      expect(approvals(approve)).toEqual([])
       expect(approve).toHaveBeenCalledWith('repos/o/r/issues/5/labels', { labels: ['yoke-risk-sampled'] })
       expect(section).toContain('**Decision:** low risk, needs a human')
       expect(section).toContain(
         '- sampled for a human check, one of 25% of low-risk PRs: it would otherwise have been approved by `yoke-review`, so it needs a manual approval',
       )
-      expect(approve).toHaveBeenCalledOnce()
+      expect(riskComment(approve)?.[1]).toEqual({ commit_id: head, event: 'COMMENT', body: section })
       expect(section).toContain('**Actions:**\n- labelled `yoke-risk-sampled`')
     })
 
@@ -534,7 +535,7 @@ describe('riskReview', () => {
     it('approves when the roll is above the rate', async () => {
       const { riskDeps, approve } = deps({ policy: samplePolicy, roll: 0.25 })
       expect(await riskReview('success', context(), riskDeps)).not.toContain('sampled')
-      expect(approve).toHaveBeenCalledOnce()
+      expect(approvals(approve)).toHaveLength(1)
       expect(approve).toHaveBeenCalledWith('repos/o/r/pulls/5/reviews', expect.objectContaining({ event: 'APPROVE' }))
     })
 
@@ -543,7 +544,7 @@ describe('riskReview', () => {
       const section = await riskReview('success', context(), riskDeps)
       expect(section).toContain('already sampled for a human check (labelled `spot-check`): it would otherwise have been approved')
       expect(random).not.toHaveBeenCalled()
-      expect(approve).not.toHaveBeenCalled()
+      expect(approvals(approve)).toEqual([])
     })
 
     it("withdraws the App's earlier approval and auto-merge when a PR is sampled", async () => {
@@ -565,7 +566,7 @@ describe('riskReview', () => {
       const { riskDeps, approve, random } = deps({ policy: samplePolicy, roll: 0, files: [{ filename: '.github/a.md' }] })
       await riskReview('success', context(), riskDeps)
       expect(random).not.toHaveBeenCalled()
-      expect(approve).not.toHaveBeenCalled()
+      expect(approvals(approve)).toEqual([])
     })
 
     it('records a label GitHub refused', async () => {
@@ -576,9 +577,9 @@ describe('riskReview', () => {
     })
   })
 
-  it('records the decision on a failed review too', async () => {
+  it('posts the decision as an App comment review on a failed review too', async () => {
     const failed = '## Code review failed\n\nThe review did not complete.'
-    const { riskDeps, put } = deps({
+    const { riskDeps, approve } = deps({
       reviews: [
         {
           id: 9,
@@ -589,25 +590,16 @@ describe('riskReview', () => {
         },
       ],
     })
-    await riskReview('failure', context(), riskDeps)
-    expect(put).toHaveBeenCalledWith('repos/o/r/pulls/5/reviews/9', {
-      body: expect.stringMatching(/^## Code review failed[\s\S]*\n\n## Risk\n/),
-    })
+    const section = await riskReview('failure', context(), riskDeps)
+    expect(section).toMatch(/^## Risk\n\n\*\*Decision:\*\* low risk, needs a human/)
+    expect(riskComment(approve)?.[1]).toEqual({ commit_id: head, event: 'COMMENT', body: section })
+    expect(approvals(approve)).toEqual([])
   })
 
-  it('only logs the decision when no review was posted', async () => {
-    const { riskDeps, put, log } = deps({ reviews: [] })
-    await riskReview('failure', context(), riskDeps)
-    expect(put).not.toHaveBeenCalled()
-    expect(log).toHaveBeenCalledWith(expect.stringContaining('the risk decision is only logged here'))
-  })
-})
-
-describe('withRiskSection', () => {
-  it('replaces an earlier risk section', () => {
-    expect(withRiskSection('## Adversarial review\n\nok\n\n## Risk\n\nold', '## Risk\n\nnew')).toBe(
-      '## Adversarial review\n\nok\n\n## Risk\n\nnew',
-    )
+  it('only logs the decision without the App', async () => {
+    const { riskDeps, log } = deps({ app: false })
+    await riskReview('success', context(), riskDeps)
+    expect(log).toHaveBeenCalledWith('No `yoke-review` App token, so the risk decision is only logged here.')
   })
 })
 

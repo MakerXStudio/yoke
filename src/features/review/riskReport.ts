@@ -1,7 +1,7 @@
 import { z } from 'zod'
 
 import { ReviewError } from './pr'
-import { fetchPolicy, type Get, reviewAuthor } from './riskInputs'
+import { fetchPolicy, type Get, isRiskReview } from './riskInputs'
 import { parseRiskPolicy, RiskPolicyError, riskPolicyPath, sampleLabel } from './riskPolicy'
 import { sampledMarker } from './riskSample'
 
@@ -31,8 +31,6 @@ type Review = z.infer<typeof reviewsSchema>[number]
 
 type Row = { pull: Pull; decision: string; approved: boolean; sampled: boolean; verdict: string | null }
 
-const riskMarker = '\n\n## Risk\n'
-
 async function labelFor(repo: string, deps: ReportDeps): Promise<{ label: string; note: string | null }> {
   const policy = await fetchPolicy(repo, deps)
   if (!policy) return { label: sampleLabel, note: `no ${riskPolicyPath} on the default branch, so risk review is off` }
@@ -45,8 +43,7 @@ async function labelFor(repo: string, deps: ReportDeps): Promise<{ label: string
 }
 
 function riskSectionOf(reviews: Review[]): string | null {
-  const body = reviews.findLast((review) => review.user?.login === reviewAuthor && review.body.includes(riskMarker))?.body
-  return body ? body.slice(body.indexOf(riskMarker) + 2) : null
+  return reviews.findLast(isRiskReview)?.body ?? null
 }
 
 function humanVerdict(reviews: Review[], author: string | undefined): string {

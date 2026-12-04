@@ -170,7 +170,7 @@ In `merge` mode, after approving, the App enables auto-merge bound to the approv
 
 When a later run on the PR is not approved, for a push that is no longer low risk or a review that failed, the App dismisses its earlier approvals and disables the auto-merge it enabled, and lists both under **Actions** in the `## Risk` section. A push the review skips, because a review already started for the PR, isn't rated, so the `push` job does the same and logs it. Auto-merge someone else enabled is left alone.
 
-Every review posted in a repo with a policy, failed reviews included, gets a `## Risk` section with the decision, its reasons (including the AI rating and whether it was used), the head commit SHA, and the policy file's commit SHA on the default branch. The approval carries the same section. A step failure never fails the review job.
+On every reviewed PR in a repo with a policy, failed reviews included, the App posts its own `## Risk` review with the decision, its reasons (including the AI rating and whether it was used), the head commit SHA, and the policy file's commit SHA on the default branch: an approval when it approves, a comment otherwise. It never edits the adversarial review. A step failure never fails the review job.
 
 `yoke review ci --risk` adds the App's input and secret to the caller, writes an example `.github/yoke-risk.yml` if there is none, and prints the App permissions and repo settings below. With `--print` it prints the example policy instead.
 
@@ -184,7 +184,7 @@ To set it up, run `/review-ci-risk` once `/review-ci`'s workflow is merged. It r
 - **Policy:** `.github/yoke-risk.yml` is on the default branch and parses, or its parse error. A local `.github/yoke-risk.yml` that doesn't parse, or lists a lock file such as `package-lock.json` in `alwaysHuman`, fails it too, so a draft is checked before it's merged.
 - **Merge mode:** in `merge` mode, read from the local `.github/yoke-risk.yml` if there is one, otherwise the default branch's, **Allow auto-merge** is on and the default branch requires 1 approval and dismisses stale approvals on push, through classic branch protection or rulesets. It turns on what's missing, adding a `yoke risk` ruleset for the approval rule, and says what it changed; without the rights to, it says what a repo admin must do.
 - **App installed:** the App token step of the latest review run that tried it succeeded, read from the job log since the step continues on error; a failed step gives the App's install link.
-- **Working:** the latest `## Risk` section on the 20 most recently updated PRs was posted with the App. Until one is, open or push to a PR once the setup is merged.
+- **Working:** the App has posted a `## Risk` review on one of the 20 most recently updated PRs. Until it has, open or push to a PR once the setup is merged.
 
 To set it up by hand, create a GitHub App named `yoke-review`, with no webhook and these permissions: repository Contents read and write, Pull requests read and write, Metadata read; organization Members read. Install it only on the repos that opt in, then pass its client ID and private key to the caller:
 
@@ -195,7 +195,7 @@ To set it up by hand, create a GitHub App named `yoke-review`, with no webhook a
       YOKE_REVIEW_APP_PRIVATE_KEY: ${{ secrets.YOKE_REVIEW_APP_PRIVATE_KEY }}
 ```
 
-Don't reuse the `yoke-release` App: it bypasses yoke's `main` ruleset. Without the App token the `## Risk` section records the decision and says nothing was approved.
+Don't reuse the `yoke-release` App: it bypasses yoke's `main` ruleset. Without the App token nothing is approved or posted; the decision is only logged in the job.
 
 For `merge` mode, turn on **Allow auto-merge** in the repo's general settings, and on the default branch require the `review / gate` check and an approving review, and dismiss stale approvals when new commits are pushed. Auto-merge stays on across pushes, so these keep a push from merging on an earlier approval before it is rated again, even if the risk step fails.
 
@@ -203,7 +203,7 @@ For `merge` mode, turn on **Allow auto-merge** in the repo's general settings, a
 
 Instead of approving a low-risk PR, the App picks it at random with the chance `sample.rate`. A sampled PR isn't approved or auto-merged: the `## Risk` section says it was sampled and would otherwise have been approved (and, in `merge` mode, auto-merged), so it needs a manual approval. The App labels it `sample.label` and withdraws any approval or auto-merge it gave an earlier push. A PR with the label stays sampled on later pushes. Each step is listed under **Actions**, including a label GitHub refused.
 
-`yoke review risk-report [owner/repo...]` lists, for each repo (default: the current one), the risk decision on each of its 30 most recently updated PRs (`--limit`, up to 100), and for each sampled PR the last human approval or changes request, so you can see how often a person disagreed with what would have been an automated approval and tune the policy. It reads the decisions from the `## Risk` sections the review posted, and the label from each repo's policy.
+`yoke review risk-report [owner/repo...]` lists, for each repo (default: the current one), the risk decision on each of its 30 most recently updated PRs (`--limit`, up to 100), and for each sampled PR the last human approval or changes request, so you can see how often a person disagreed with what would have been an automated approval and tune the policy. It reads the decisions from the App's `## Risk` reviews, and the label from each repo's policy.
 
 ```text
 o/r: 4 of the 30 most recently updated PRs have a risk decision; 1 auto-approved, 2 sampled (1 approved, 1 changes requested, 0 without a verdict)

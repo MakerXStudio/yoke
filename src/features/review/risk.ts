@@ -2,13 +2,15 @@ import { randomInt } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
+import { z } from 'zod'
+
 import { parseSynthesis, type Synthesis } from './findings'
 import { gateContext, type GateContext } from './gate'
 import { githubGet, githubGraphql, githubPaginate, githubPost, githubPut, runAs } from './pr'
 import { reviewRunDir } from './reviewRunDir'
 import { type AuthorApi, type AuthorCheck, checkAuthor } from './riskAuthor'
-import { type Decision, decide, riskSection, withRiskSection } from './riskDecision'
-import { fetchPolicy, fetchPull, type Policy, type PostedReview, type PullInfo, rate, reviewAuthor } from './riskInputs'
+import { type Decision, decide, riskSection } from './riskDecision'
+import { fetchPolicy, fetchPull, type Policy, type PostedReview, type PullInfo, rate } from './riskInputs'
 import { type AppClient, enableMerge, withdraw } from './riskMerge'
 import { riskPolicyPath, type RiskPolicy, withAiRating } from './riskPolicy'
 import { markSampled, rollSample, type Sampled } from './riskSample'
@@ -16,7 +18,6 @@ import { markSampled, rollSample, type Sampled } from './riskSample'
 export type RiskDeps = {
   get: (path: string) => Promise<unknown>
   paginate: (path: string) => Promise<unknown[]>
-  put: (path: string, body: unknown) => Promise<unknown>
   graphql: (query: string, variables: Record<string, string>) => Promise<unknown>
   app?: AppClient
   findings: (pull: PullInfo) => Synthesis | null
@@ -35,16 +36,31 @@ const sampledWithdrawal = (head: string) => ({
   message: `${head} was sampled for a human check, so it needs a manual approval.`,
 })
 
-async function act(decision: Decision, approvalBody: string, { repo, pull, reviews, policy, app, sampled }: Act, deps: RiskDeps) {
-  if (sampled && policy)
-    return [
-      ...(sampled.fresh ? await markSampled(repo, pull, policy, app) : []),
-      ...(await withdraw(repo, pull, reviews, app, sampledWithdrawal(pull.head.sha))),
-    ]
-  if (!decision.approved || !policy) return withdraw(repo, pull, reviews, app)
-  await app.post(`repos/${repo}/pulls/${pull.number}/reviews`, { commit_id: pull.head.sha, event: 'APPROVE', body: approvalBody })
+const createdSchema = z.object({ id: z.number() })
+
+async function notApprovedActions({ repo, pull, reviews, policy, app, sampled }: Act): Promise<string[]> {
+  if (!sampled || !policy) return withdraw(repo, pull, reviews, app)
+  return [
+    ...(sampled.fresh ? await markSampled(repo, pull, policy, app) : []),
+    ...(await withdraw(repo, pull, reviews, app, sampledWithdrawal(pull.head.sha))),
+  ]
+}
+
+async function postRisk(decision: Decision, proof: string, act: Act, deps: RiskDeps): Promise<string> {
+  const { repo, pull, policy, app } = act
+  const reviewsPath = `repos/${repo}/pulls/${pull.number}/reviews`
+  if (!decision.approved || !policy) {
+    const section = riskSection(decision, proof, await notApprovedActions(act))
+    await app.post(reviewsPath, { commit_id: pull.head.sha, event: 'COMMENT', body: section })
+    return section
+  }
+  const approval = riskSection(decision, proof)
+  const { id } = createdSchema.parse(await app.post(reviewsPath, { commit_id: pull.head.sha, event: 'APPROVE', body: approval }))
   deps.log(`Approved #${pull.number} at ${pull.head.sha} as ${app.login}.`)
-  return policy.mode === 'merge' ? [await enableMerge(repo, pull, policy, app)] : []
+  if (policy.mode !== 'merge') return approval
+  const section = riskSection(decision, proof, [await enableMerge(repo, pull, policy, app)])
+  await app.put(`${reviewsPath}/${id}`, { body: section })
+  return section
 }
 
 function sampleDecision(decision: Decision, policy: RiskPolicy | null, pull: PullInfo, random: () => number) {
@@ -89,16 +105,9 @@ export async function riskReview(reviewResult: string, { repo, event }: GateCont
   })
   const { sampled, decision } = sampleDecision(decided, policy, pull, deps.random)
   const proof = evidence(pull.head.sha, policyFile, policy?.mode)
-  const actions = deps.app
-    ? await act(decision, riskSection(decision, proof), { repo, pull, reviews, policy, app: deps.app, sampled }, deps)
-    : []
-  const section = riskSection(decision, proof, actions)
-  if (posted)
-    await deps.put(`repos/${repo}/pulls/${pull.number}/reviews/${posted.id}`, {
-      body: withRiskSection(posted.body, section),
-    })
-  else deps.log(`No review by ${reviewAuthor} was posted for ${pull.head.sha}, so the risk decision is only logged here.`)
-  return section
+  if (deps.app) return postRisk(decision, proof, { repo, pull, reviews, policy, app: deps.app, sampled }, deps)
+  deps.log('No `yoke-review` App token, so the risk decision is only logged here.')
+  return riskSection(decision, proof)
 }
 
 type PullRef = {
@@ -136,7 +145,6 @@ export async function runRiskReview(reviewResult: string, out: (message: string)
   const deps: RiskDeps = {
     get: (path) => githubGet(path),
     paginate: (path) => githubPaginate(path),
-    put: (path, body) => githubPut(path, body),
     graphql: (query, variables) => githubGraphql(query, variables),
     app: appClient(env),
     findings: cachedFindings,

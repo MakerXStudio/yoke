@@ -4,12 +4,10 @@ import type { GateApi, Repo } from './ciGate'
 import type { Caller } from './ciRiskCaller'
 import type { Check, OwnedRepo } from './ciRiskCheck'
 import type { RiskApi } from './ciRiskMerge'
-import { reviewAuthor } from './riskInputs'
+import { isRiskReview } from './riskInputs'
 
 const appTokenStep = /^Get a yoke-review App token\b/
 const appTokenLogGroup = '##[group]Run actions/create-github-app-token@'
-const noAppMarker = 'no `yoke-review` App token'
-const riskMarker = '\n\n## Risk\n'
 const recentRuns = 10
 const recentPrs = 20
 
@@ -20,7 +18,7 @@ const jobsSchema = z.object({
   ),
 })
 const pullsSchema = z.array(z.object({ number: z.number(), html_url: z.string() }))
-const reviewsSchema = z.array(z.object({ id: z.number(), body: z.string(), user: z.object({ login: z.string() }).nullable() }))
+const reviewsSchema = z.array(z.object({ id: z.number(), body: z.string(), user: z.object({ type: z.string() }).nullable() }))
 
 function tokenStepLogFailed(log: string): boolean {
   const lines = log.split('\n')
@@ -70,32 +68,25 @@ export async function appCheck(api: RiskApi, repo: OwnedRepo, caller: Caller | u
   return pending
 }
 
-async function riskSection(api: GateApi, repo: Repo): Promise<{ url: string; section: string } | undefined> {
+async function riskReviewUrl(api: GateApi, repo: Repo): Promise<string | undefined> {
   const pulls = pullsSchema.parse(
     await api.get(`repos/${repo.full_name}/pulls?state=all&sort=updated&direction=desc&per_page=${recentPrs}`),
   )
   for (const pull of pulls) {
     const reviews = reviewsSchema.parse(await api.get(`repos/${repo.full_name}/pulls/${pull.number}/reviews?per_page=100`))
-    const review = reviews.findLast((entry) => entry.user?.login === reviewAuthor && entry.body.includes(riskMarker))
-    if (review)
-      return { url: `${pull.html_url}#pullrequestreview-${review.id}`, section: review.body.slice(review.body.indexOf(riskMarker)) }
+    const review = reviews.findLast(isRiskReview)
+    if (review) return `${pull.html_url}#pullrequestreview-${review.id}`
   }
   return undefined
 }
 
 export async function workingCheck(api: GateApi, repo: Repo): Promise<Check> {
-  const found = await riskSection(api, repo)
-  if (!found)
+  const url = await riskReviewUrl(api, repo)
+  if (!url)
     return {
       name: 'Working',
       passed: false,
-      detail: `No \`## Risk\` section on the ${recentPrs} most recently updated PRs: ${repo.html_url}/pulls. Once the setup is merged, open or push to a PR, then run this again.`,
+      detail: `No \`## Risk\` review from the yoke-review App on the ${recentPrs} most recently updated PRs: ${repo.html_url}/pulls. Once the setup is merged, open or push to a PR, then run this again.`,
     }
-  if (found.section.includes(noAppMarker))
-    return {
-      name: 'Working',
-      passed: false,
-      detail: `The latest \`## Risk\` section was posted without the yoke-review App: ${found.url}. Fix the checks above, then push to a PR.`,
-    }
-  return { name: 'Working', passed: true, detail: `The latest \`## Risk\` section was posted with the App: ${found.url}` }
+  return { name: 'Working', passed: true, detail: `The yoke-review App posted a \`## Risk\` review: ${url}` }
 }

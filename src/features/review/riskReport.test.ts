@@ -4,9 +4,9 @@ import { ReviewError } from './pr'
 import { type ReportDeps, riskReport, runRiskReport } from './riskReport'
 
 const risk = (decision: string, actions = '') =>
-  `## Adversarial review\n\nok\n\n## Risk\n\n**Decision:** ${decision}\n\n- reason${actions ? `\n\n**Actions:**\n- ${actions}` : ''}`
+  `## Risk\n\n**Decision:** ${decision}\n\n- reason${actions ? `\n\n**Actions:**\n- ${actions}` : ''}`
 
-const bot = { login: 'github-actions[bot]', type: 'Bot' }
+const bot = { login: 'yoke-review[bot]', type: 'Bot' }
 const person = (login: string) => ({ login, type: 'User' })
 
 function deps(policy: string | null = 'sample:\n  rate: 0.5\n  label: spot'): ReportDeps & { get: ReturnType<typeof vi.fn> } {
